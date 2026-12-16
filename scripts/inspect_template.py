@@ -16,7 +16,10 @@ import html
 import io
 import json
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -44,6 +47,20 @@ OOXML_NAMESPACES = {
     "o": "urn:schemas-microsoft-com:office:office",
 }
 
+FONT_ALIASES = {
+    "宋体": "SimSun",
+    "新宋体": "NSimSun",
+    "黑体": "SimHei",
+    "楷体": "KaiTi",
+    "楷体_gb2312": "KaiTi",
+    "仿宋": "FangSong",
+    "仿宋_gb2312": "FangSong",
+    "微软雅黑": "Microsoft YaHei",
+    "等线": "DengXian",
+}
+
+INSTRUCTIONAL_RED_COLORS = {"FF0000", "C00000", "FF0033", "EE0000"}
+
 ROLES = (
     "title",
     "author",
@@ -58,6 +75,238 @@ ROLES = (
     "table_caption",
     "reference",
 )
+
+
+def clean_font_name(name: str | None) -> str | None:
+    """Normalize LibreOffice semicolon-joined or localized Chinese font names."""
+    if not name:
+        return name
+    raw = name.strip()
+    if ";" in raw:
+        parts = [p.strip() for p in raw.split(";") if p.strip()]
+        ascii_parts = [p for p in parts if p.isascii()]
+        if ascii_parts:
+            return ascii_parts[-1]
+        raw = parts[-1] if parts else raw
+    return FONT_ALIASES.get(raw.lower(), FONT_ALIASES.get(raw, raw))
+
+
+def _is_cjk_font(name: str | None) -> bool:
+    if not name:
+        return False
+    low = name.strip().lower()
+    if low in {"simsun", "nsimsun", "simhei", "kaiti", "fangsong", "microsoft yahei", "dengxian", "stsong", "stheiti", "stkaiti", "stfangsong"}:
+        return True
+    return any("\u4e00" <= ch <= "\u9fff" for ch in name)
+
+
+def _clean_rfonts_elem(rfonts: ET.Element | None, normalize_ascii: bool = False) -> None:
+    if rfonts is None:
+        return
+    for attr_name in ("ascii", "hAnsi", "eastAsia", "cs"):
+        key = _w(attr_name)
+        val = rfonts.get(key)
+        if val:
+            cleaned = clean_font_name(val)
+            if cleaned:
+                rfonts.set(key, cleaned)
+    if normalize_ascii:
+        for attr_name in ("ascii", "hAnsi", "cs"):
+            key = _w(attr_name)
+            val = rfonts.get(key)
+            if val and _is_cjk_font(val):
+                rfonts.set(key, "Times New Roman")
+        if rfonts.get(_w("ascii")) is None and _is_cjk_font(rfonts.get(_w("eastAsia"))):
+            rfonts.set(_w("ascii"), "Times New Roman")
+            rfonts.set(_w("hAnsi"), "Times New Roman")
+
+
+def _sanitize_rpr_elem(
+    rpr: ET.Element | None,
+    normalize_ascii: bool = False,
+    fallback_east_asia: str | None = None,
+) -> ET.Element | None:
+    if rpr is None:
+        return None
+    cloned = copy.deepcopy(rpr)
+    rfonts = cloned.find(_w("rFonts"))
+    _clean_rfonts_elem(rfonts, normalize_ascii=normalize_ascii)
+    if rfonts is not None and fallback_east_asia and not rfonts.get(_w("eastAsia")):
+        cleaned_fb = clean_font_name(fallback_east_asia)
+        if cleaned_fb:
+            rfonts.set(_w("eastAsia"), cleaned_fb)
+    color_el = cloned.find(_w("color"))
+    if color_el is not None:
+        cval = (color_el.get(_w("val")) or "").strip().upper()
+        if cval in INSTRUCTIONAL_RED_COLORS:
+            cloned.remove(color_el)
+    for bdr_el in list(cloned.findall(_w("bdr"))):
+        cloned.remove(bdr_el)
+    sz_el = cloned.find(_w("sz"))
+    sz_cs_el = cloned.find(_w("szCs"))
+    if sz_el is None and sz_cs_el is not None and sz_cs_el.get(_w("val")):
+        new_sz = ET.Element(_w("sz"))
+        new_sz.set(_w("val"), sz_cs_el.get(_w("val")))
+        idx = list(cloned).index(sz_cs_el)
+        cloned.insert(idx, new_sz)
+    return cloned
+
+
+def _is_instructional_run(r_elem: ET.Element) -> bool:
+    rpr = r_elem.find(_w("rPr"))
+    if rpr is None:
+        return False
+    color_el = rpr.find(_w("color"))
+    if color_el is not None and (color_el.get(_w("val")) or "").strip().upper() in INSTRUCTIONAL_RED_COLORS:
+        return True
+    if rpr.find(_w("bdr")) is not None:
+        return True
+    return False
+
+
+def _is_red_instruction_para(p_elem: ET.Element) -> bool:
+    visible_runs = []
+    for r in p_elem.findall(_w("r")):
+        t = "".join(x.text or "" for x in r.findall(_w("t"))).strip()
+        if t:
+            visible_runs.append(r)
+    if not visible_runs:
+        return False
+    return all(_is_instructional_run(r) for r in visible_runs)
+
+
+EXTRA_CONTENT_TYPES = {
+    "emf": "image/x-emf",
+    "wmf": "image/x-wmf",
+    "svg": "image/svg+xml",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+    "tif": "image/tiff",
+    "tiff": "image/tiff",
+}
+
+
+def prepare_template_docx(target: Path, out_docx: Path | None = None) -> tuple[Path, tempfile.TemporaryDirectory | None]:
+    """Ensure *target* is a clean .docx file (auto-converting .doc/.dot/.dotx via soffice if needed).
+
+    Sanitizes LibreOffice semicolon font names, .dotx content-types, and missing media content-type
+    declarations. If *out_docx* is provided, writes the normalized .docx archive there.
+    """
+    if target.is_dir():
+        return target, None
+    if not target.exists():
+        raise FileNotFoundError(f"Template path does not exist: {target}")
+
+    tmp_dir_obj = tempfile.TemporaryDirectory(prefix="inspect-tpl-")
+    tmp_dir = Path(tmp_dir_obj.name)
+
+    needs_soffice = target.suffix.lower() in {".doc", ".dot"} or not zipfile.is_zipfile(target)
+    if needs_soffice:
+        soffice_py = Path(__file__).resolve().parent / "office" / "soffice.py"
+        conv_dir = tmp_dir / "conv"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [sys.executable, str(soffice_py), "--headless", "--convert-to", "docx", "--outdir", str(conv_dir), str(target)],
+            capture_output=True,
+            text=True,
+        )
+        converted = sorted(conv_dir.glob("*.docx"))
+        if res.returncode != 0 or not converted:
+            tmp_dir_obj.cleanup()
+            raise RuntimeError(
+                f"Failed to convert {target} to .docx via LibreOffice: {(res.stderr or res.stdout).strip()}"
+            )
+        src_docx = converted[0]
+    else:
+        src_docx = target
+
+    # Inspect/sanitize parts inside src_docx when needed (from .doc, .dotx, or containing semicolon fonts)
+    with zipfile.ZipFile(src_docx, "r") as zin:
+        entries = {info.filename: zin.read(info.filename) for info in zin.infolist() if not info.is_dir()}
+
+    dirty = False
+    for name, raw in list(entries.items()):
+        if not name.endswith(".xml"):
+            continue
+        if name == "[Content_Types].xml":
+            text = raw.decode("utf-8", errors="ignore")
+            new_text = text.replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            )
+            # Declare any media extensions present in archive but missing in [Content_Types].xml
+            media_exts = {
+                Path(k).suffix.lstrip(".").lower()
+                for k in entries
+                if k.startswith("word/media/") and Path(k).suffix
+            }
+            if media_exts:
+                try:
+                    ct_root = ET.fromstring(new_text.encode("utf-8"))
+                    ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+                    ET.register_namespace("", ct_ns)
+                    existing_exts = {
+                        (el.get("Extension") or "").lower()
+                        for el in ct_root.findall(f"{{{ct_ns}}}Default")
+                    }
+                    missing = [ext for ext in sorted(media_exts) if ext not in existing_exts and ext in EXTRA_CONTENT_TYPES]
+                    if missing:
+                        insert_pos = 0
+                        for idx_child, child in enumerate(list(ct_root)):
+                            if child.tag == f"{{{ct_ns}}}Default":
+                                insert_pos = idx_child + 1
+                        for ext in missing:
+                            d_el = ET.Element(f"{{{ct_ns}}}Default", {"Extension": ext, "ContentType": EXTRA_CONTENT_TYPES[ext]})
+                            ct_root.insert(insert_pos, d_el)
+                            insert_pos += 1
+                        new_text = ET.tostring(ct_root, encoding="unicode", xml_declaration=True)
+                except ET.ParseError:
+                    pass
+            if new_text != text:
+                entries[name] = new_text.encode("utf-8")
+                dirty = True
+            continue
+
+        if name.startswith("word/") and (needs_soffice or b";" in raw):
+            try:
+                root = _parse_xml_bytes(raw)
+                changed_xml = False
+                for rf in root.iter(_w("rFonts")):
+                    for attr_name in ("ascii", "hAnsi", "eastAsia", "cs"):
+                        key = _w(attr_name)
+                        val = rf.get(key)
+                        if val:
+                            cleaned = clean_font_name(val)
+                            if cleaned != val:
+                                rf.set(key, cleaned)
+                                changed_xml = True
+                if changed_xml:
+                    entries[name] = _sync_mc_ignorable_bytes(
+                        ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                    )
+                    dirty = True
+            except ET.ParseError:
+                pass
+
+    final_docx = out_docx if out_docx is not None else (tmp_dir / "prepared.docx")
+    if dirty or needs_soffice or out_docx is not None:
+        final_docx.parent.mkdir(parents=True, exist_ok=True)
+        if not dirty and src_docx != final_docx:
+            shutil.copyfile(src_docx, final_docx)
+        else:
+            with zipfile.ZipFile(final_docx, "w", zipfile.ZIP_DEFLATED) as zout:
+                for fname, payload in entries.items():
+                    zout.writestr(fname, payload)
+        if out_docx is not None:
+            tmp_dir_obj.cleanup()
+            return final_docx, None
+        return final_docx, tmp_dir_obj
+
+    tmp_dir_obj.cleanup()
+    return src_docx, None
 
 
 def _register_ooxml_namespaces(xml_bytes: bytes | None = None) -> None:
@@ -80,6 +329,27 @@ def _register_ooxml_namespaces(xml_bytes: bytes | None = None) -> None:
 def _parse_xml_bytes(xml_bytes: bytes) -> ET.Element:
     _register_ooxml_namespaces(xml_bytes)
     return ET.fromstring(xml_bytes)
+
+
+def _sync_mc_ignorable_bytes(xml_bytes: bytes) -> bytes:
+    """Keep only prefixes in mc:Ignorable that are declared via xmlns:<p>= in the root element."""
+    text = xml_bytes.decode("utf-8")
+    m_root = re.search(r"<[A-Za-z_][\w:.-]*([^>]*)>", text)
+    if not m_root:
+        return xml_bytes
+    root_attrs = m_root.group(1)
+    declared = set(re.findall(r'\bxmlns:([A-Za-z_][\w.-]*)=', root_attrs))
+
+    def _filter_ignorable(match: re.Match) -> str:
+        kept = [tok for tok in match.group(2).split() if tok in declared]
+        if not kept:
+            return ""
+        return f'{match.group(1)}"{" ".join(kept)}"'
+
+    new_attrs = re.sub(r'(\s+mc:Ignorable=)"([^"]*)"', _filter_ignorable, root_attrs)
+    if new_attrs != root_attrs:
+        text = text[: m_root.start(1)] + new_attrs + text[m_root.end(1) :]
+    return text.encode("utf-8")
 
 
 def _serialize_elem(elem: ET.Element | None) -> str | None:
@@ -415,30 +685,54 @@ def _parse_styles(styles_bytes: bytes | None) -> tuple[list[dict], dict[str, ET.
     return styles, raw_by_id, default_ppr, default_rpr
 
 
-def _strip_sectpr_and_serialize(ppr: ET.Element | None) -> str | None:
+def _strip_sectpr_and_serialize(ppr: ET.Element | None, normalize_ascii: bool = False) -> str | None:
     if ppr is None:
         return None
     cloned = copy.deepcopy(ppr)
     for sp in list(cloned.findall(_w("sectPr"))):
         cloned.remove(sp)
+    rpr = cloned.find(_w("rPr"))
+    if rpr is not None:
+        san = _sanitize_rpr_elem(rpr, normalize_ascii=normalize_ascii)
+        cloned.remove(rpr)
+        if san is not None and (len(san) > 0 or san.attrib):
+            cloned.append(san)
     if len(cloned) == 0 and not cloned.attrib:
         return None
     return _serialize_elem(cloned)
 
 
-def _sample_para_rpr(p_elem: ET.Element) -> ET.Element | None:
+def _sample_para_rpr(p_elem: ET.Element, normalize_ascii: bool = False) -> ET.Element | None:
     for r_elem in p_elem.findall(_w("r")):
-        # Prefer a run that carries visible text over formatting-only or empty runs
+        t_el = r_elem.find(_w("t"))
+        rpr = r_elem.find(_w("rPr"))
+        if t_el is not None and (t_el.text or "").strip() and rpr is not None and not _is_instructional_run(r_elem):
+            return _sanitize_rpr_elem(rpr, normalize_ascii=normalize_ascii)
+    for r_elem in p_elem.findall(_w("r")):
         t_el = r_elem.find(_w("t"))
         rpr = r_elem.find(_w("rPr"))
         if t_el is not None and (t_el.text or "").strip() and rpr is not None:
-            return rpr
+            return _sanitize_rpr_elem(rpr, normalize_ascii=normalize_ascii)
     for r_elem in p_elem.findall(_w("r")):
         rpr = r_elem.find(_w("rPr"))
         if rpr is not None:
-            return rpr
+            return _sanitize_rpr_elem(rpr, normalize_ascii=normalize_ascii)
     ppr = p_elem.find(_w("pPr"))
-    return ppr.find(_w("rPr")) if ppr is not None else None
+    rpr = ppr.find(_w("rPr")) if ppr is not None else None
+    return _sanitize_rpr_elem(rpr, normalize_ascii=normalize_ascii) if rpr is not None else None
+
+
+def _rpr_differs_from_style(para_rpr: ET.Element | None, raw_st: ET.Element | None) -> bool:
+    if para_rpr is None:
+        return False
+    p_dict = _extract_rpr_dict(para_rpr)
+    st_dict = _extract_rpr_dict(raw_st.find(_w("rPr")) if raw_st is not None else None)
+    for key in ("size_half_pt", "font_east_asia", "bold"):
+        pv = p_dict.get(key)
+        sv = st_dict.get(key)
+        if pv is not None and pv != sv:
+            return True
+    return False
 
 
 def _style_tokens(style: dict) -> tuple[str, str]:
@@ -493,10 +787,10 @@ def _match_styles_to_roles(styles: list[dict]) -> dict[str, tuple[dict, str]]:
         "abstract_heading": (["abstractheading", "abstract title", "abstracttitle", "摘要标题", "摘要头"], ()),
         "abstract_body": (["abstractbody", "abstract text", "abstracttext", "abstract", "摘要正文", "摘要"], ("heading", "title", "标题")),
         "keywords": (["keywords", "keyword", "关键词", "关键字"], ()),
-        "h1": (["heading1", "heading 1", "标题 1", "标题1", "一级标题", "1"], ("toc",)),
-        "h2": (["heading2", "heading 2", "标题 2", "标题2", "二级标题", "2"], ("toc",)),
-        "h3": (["heading3", "heading 3", "标题 3", "标题3", "三级标题", "3"], ("toc",)),
-        "body": (["normal", "正文", "bodytext", "body text", "first paragraph", "firstparagraph", "正文文本"], ()),
+        "h1": (["heading1", "heading 1", "标题 1", "标题1", "一级标题"], ("toc",)),
+        "h2": (["heading2", "heading 2", "标题 2", "标题2", "二级标题"], ("toc",)),
+        "h3": (["heading3", "heading 3", "标题 3", "标题3", "三级标题"], ("toc",)),
+        "body": (["正文", "bodytext", "body text", "正文文本", "first paragraph", "firstparagraph", "normal"], ()),
         "figure_caption": (["figurecaption", "figure caption", "figcaption", "图题", "图注", "图标题", "caption", "题注"], ("table", "表")),
         "table_caption": (["tablecaption", "table caption", "tabcaption", "表题", "表注", "表标题", "caption", "题注"], ("figure", "图")),
         "reference": (["bibliography", "references", "reference", "参考文献", "ref"], ("footnote", "endnote", "comment")),
@@ -525,6 +819,7 @@ def _analyze_paragraphs(
     raw_styles: dict[str, ET.Element],
     default_ppr: ET.Element | None,
     default_rpr: ET.Element | None,
+    sections: list[dict] | None = None,
 ) -> tuple[dict[str, dict], dict[str, object], dict[str, object]]:
     """Scan document.xml paragraphs for role_map, detected_seq_ids, and furniture_and_slots."""
     style_roles = _match_styles_to_roles(styles)
@@ -582,8 +877,17 @@ def _analyze_paragraphs(
     for tbl in body.findall(f".//{_w('tbl')}"):
         table_ps.update(tbl.findall(f".//{_w('p')}"))
 
+    sections = sections or []
+    main_body_sec_idx = 0
+    if len(sections) >= 2 and (sections[0].get("columns", {}).get("count", 1) == 1):
+        for s_item in sections[1:]:
+            if s_item.get("columns", {}).get("count", 1) >= 2:
+                main_body_sec_idx = s_item.get("index", 1)
+                break
+
     toc_indices: list[int] = []
     para_records: list[dict] = []
+    cur_sec_idx = 0
 
     for idx, p in enumerate(all_ps):
         ppr = p.find(_w("pPr"))
@@ -609,6 +913,7 @@ def _analyze_paragraphs(
         para_records.append(
             {
                 "index": idx,
+                "section_index": cur_sec_idx,
                 "elem": p,
                 "pPr": ppr,
                 "rPr": _sample_para_rpr(p),
@@ -618,8 +923,11 @@ def _analyze_paragraphs(
                 "instrs": instrs,
                 "is_toc": is_toc,
                 "in_table": p in table_ps,
+                "is_red_instr": _is_red_instruction_para(p),
             }
         )
+        if ppr is not None and ppr.find(_w("sectPr")) is not None:
+            cur_sec_idx += 1
 
     # Detect SEQ IDs and caption format
     seq_buckets: dict[str, list[str]] = {"figure": [], "table": [], "equation": [], "other": []}
@@ -678,47 +986,59 @@ def _analyze_paragraphs(
         ps = rec["pstyle"]
         ol = rec["outline_lvl"]
 
-        # Exact style matches from document.xml
+        # Exact style matches from document.xml (never sample front-matter Normal as body,
+        # and never treat BodyText/Textof before references_heading as reference sample)
         for rname, expected_sid in role_to_style_id.items():
             if ps and ps == expected_sid:
+                if rname == "body" and (
+                    rec["section_index"] < main_body_sec_idx
+                    or expected_sid.lower() == "normal"
+                    or rec["is_red_instr"]
+                ):
+                    continue
+                if rname == "reference" and references_heading_idx is None:
+                    continue
                 record_para_sample(rname, rec, f"document.xml pStyle={ps} (para {rec['index']})")
 
         # Text & outline heuristics
         if re.match(r"^(?:摘\s*要|Abstract)\s*$", txt, re.I):
             abstract_heading_idx = rec["index"]
             record_para_sample("abstract_heading", rec, f"document.xml text='摘要/Abstract' (para {rec['index']})")
-        elif re.match(r"^(?:摘\s*要|Abstract)\s*[：:]\s*\S", txt, re.I):
+        elif re.match(r"^(?:摘\s*要|Abstract)\b(?:\s*[：:]|\s+\S)", txt, re.I):
             record_para_sample("abstract_body", rec, f"document.xml inline abstract prefix (para {rec['index']})")
-        elif re.match(r"^(?:关键词|关键字|Key\s*words?)\s*[：:]", txt, re.I):
+        elif re.match(r"^(?:关键词|关键字|Key\s*words?)\s*(?:[：:]|\s+\S)", txt, re.I):
             record_para_sample("keywords", rec, f"document.xml keywords prefix (para {rec['index']})")
         elif re.match(r"^(?:参考文献|References?|Bibliography)\s*$", txt, re.I):
             references_heading_idx = rec["index"]
-        elif re.match(r"^(?:表|Table)\s*\d+(?:[.-]\d+)*(?:\s+\S|$)", txt, re.I) and len(txt) <= 100:
+        elif re.match(r"^(?:表|Table)\s*\d+(?:[.-]\d+)*(?:\s+\S|$)", txt, re.I) and len(txt) <= 100 and not rec["is_red_instr"]:
             record_para_sample("table_caption", rec, f"document.xml table caption prefix (para {rec['index']})")
-        elif re.match(r"^(?:图|Figure|Fig\.?)\s*\d+(?:[.-]\d+)*(?:\s+\S|$)", txt, re.I) and len(txt) <= 100:
+        elif re.match(r"^(?:图|Figure|Fig\.?)\s*\d+(?:[.-]\d+)*(?:\s+\S|$)", txt, re.I) and len(txt) <= 100 and not rec["is_red_instr"]:
             record_para_sample("figure_caption", rec, f"document.xml figure caption prefix (para {rec['index']})")
-        elif re.match(r"^\[\d+\]\s+\S", txt):
+        elif re.match(r"^\[\d+\]\s*\S", txt):
             record_para_sample("reference", rec, f"document.xml reference item (para {rec['index']})")
-        elif references_heading_idx is not None and rec["index"] > references_heading_idx and len(txt) > 10:
+        elif references_heading_idx is not None and rec["index"] > references_heading_idx and len(txt) > 10 and not rec["is_red_instr"]:
             record_para_sample("reference", rec, f"document.xml post-references entry (para {rec['index']})")
 
-        # Headings by outlineLvl or Chinese/numeric patterns
+        # Headings by outlineLvl or Chinese/numeric/instructional patterns
         is_non_body_heading = bool(
             re.match(r"^(?:摘\s*要|Abstract|目录|目\s*录|致\s*谢|参考文献|References?)\s*$", txt, re.I)
         )
-        if not is_non_body_heading:
+        is_caption_or_ref = bool(
+            re.match(r"^(?:表|Table|图|Figure|Fig\.?|算法|Algorithm|[\[\(【])\s*\d*", txt, re.I)
+        )
+        if not is_non_body_heading and not is_caption_or_ref and not rec["is_red_instr"]:
             if ol == 0 or (ps and ps == role_to_style_id.get("h1")) or (
-                len(txt) <= 45 and re.match(r"^(?:第[一二三四五六七八九十百\d]+[章节篇]|(?:[一二三四五六七八九十]+)[、.])\s*\S", txt)
+                len(txt) <= 45 and re.match(r"^(?:一级标题|第[一二三四五六七八九十百\d]+[章节篇]|(?:[一二三四五六七八九十]+)[、.]\s*\S|\d+\s+(?:引言|相关工作|结论|结束语)\b)", txt)
             ):
                 if first_h1_idx is None:
                     first_h1_idx = rec["index"]
                 record_para_sample("h1", rec, f"document.xml h1 pattern/outline (para {rec['index']})")
             elif ol == 1 or (ps and ps == role_to_style_id.get("h2")) or (
-                len(txt) <= 60 and re.match(r"^\d+\.\d+(?!\.\d)\s+\S", txt)
+                len(txt) <= 60 and re.match(r"^(?:二级标题|\d+\.\d+(?!\.\d)\s+\S)", txt)
             ):
                 record_para_sample("h2", rec, f"document.xml h2 pattern/outline (para {rec['index']})")
             elif ol == 2 or (ps and ps == role_to_style_id.get("h3")) or (
-                len(txt) <= 70 and re.match(r"^\d+\.\d+\.\d+\s+\S", txt)
+                len(txt) <= 70 and re.match(r"^(?:三级标题|\d+\.\d+\.\d+\s+\S)", txt)
             ):
                 record_para_sample("h3", rec, f"document.xml h3 pattern/outline (para {rec['index']})")
 
@@ -765,35 +1085,47 @@ def _analyze_paragraphs(
                 record_para_sample("author", rec, f"document.xml paragraph after title (para {rec['index']})")
                 break
 
-    # Body sample paragraph heuristic
+    # Body sample paragraph heuristic (search in main body section, never red instructions)
     if "body" not in para_samples:
-        start_search = (first_h1_idx + 1) if first_h1_idx is not None else 0
+        first_in_body_sec = next(
+            (r["index"] for r in para_records if r["section_index"] >= main_body_sec_idx),
+            0,
+        )
+        start_search = max(
+            (first_h1_idx + 1) if first_h1_idx is not None else 0,
+            first_in_body_sec,
+        )
+        sampled_indices = {rec["index"] for rec, _ in para_samples.values()}
         for rec in para_records[start_search:]:
             txt = rec["text"]
-            if not txt or rec["is_toc"] or rec["in_table"]:
+            if not txt or rec["is_toc"] or rec["in_table"] or rec["is_red_instr"]:
+                continue
+            if rec["index"] in sampled_indices:
                 continue
             ps = rec["pstyle"]
             if rec["outline_lvl"] is not None:
                 continue
             if ps and ps in {role_to_style_id.get(k) for k in ("title", "author", "h1", "h2", "h3", "figure_caption", "table_caption", "reference")}:
                 continue
-            if len(txt) >= 20 or ps == role_to_style_id.get("body"):
+            if len(txt) >= 20 or (ps and ps.lower() != "normal" and ps == role_to_style_id.get("body")):
                 record_para_sample("body", rec, f"document.xml body sample (para {rec['index']})")
                 break
 
     # Assemble final role_map combining styles.xml + document.xml samples
+    prose_roles = {"body", "reference", "abstract_body", "keywords", "figure_caption", "table_caption"}
     role_map: dict[str, dict] = {}
     for role in ROLES:
         st_match = style_roles.get(role)
         p_match = para_samples.get(role)
+        norm_ascii = role in prose_roles
 
         if st_match is None and p_match is None:
             if role == "body" and (default_ppr is not None or default_rpr is not None):
                 role_map[role] = {
                     "style_id": None,
                     "is_direct_formatted": True,
-                    "sample_pPr_xml": _strip_sectpr_and_serialize(default_ppr),
-                    "sample_rPr_xml": _serialize_elem(default_rpr),
+                    "sample_pPr_xml": _strip_sectpr_and_serialize(default_ppr, normalize_ascii=True),
+                    "sample_rPr_xml": _serialize_elem(_sanitize_rpr_elem(default_rpr, normalize_ascii=True)),
                     "source_note": "styles.xml docDefaults",
                 }
             continue
@@ -802,18 +1134,21 @@ def _analyze_paragraphs(
             st, st_note = st_match
             rec, p_note = p_match
             raw_st = raw_styles.get(st["style_id"])
-            # Check if the sample paragraph actually uses the matched style or is direct formatted
             uses_style = rec["pstyle"] == st["style_id"]
-            ppr_xml = _strip_sectpr_and_serialize(rec["pPr"])
-            style_ppr_xml = _strip_sectpr_and_serialize(raw_st.find(_w("pPr")) if raw_st is not None else None)
+            ppr_xml = _strip_sectpr_and_serialize(rec["pPr"], normalize_ascii=norm_ascii)
+            style_ppr_xml = _strip_sectpr_and_serialize(raw_st.find(_w("pPr")) if raw_st is not None else None, normalize_ascii=norm_ascii)
             if uses_style and (ppr_xml is None or (rec["pPr"] is not None and len(rec["pPr"]) <= 1 and rec["pPr"].find(_w("pStyle")) is not None)):
                 ppr_xml = style_ppr_xml or ppr_xml
             elif ppr_xml is None:
                 ppr_xml = style_ppr_xml
-            rpr_xml = _serialize_elem(rec["rPr"]) or _serialize_elem(raw_st.find(_w("rPr")) if raw_st is not None else None)
+            sanitized_para_rpr = _sanitize_rpr_elem(rec["rPr"], normalize_ascii=norm_ascii, fallback_east_asia="SimSun" if norm_ascii else None)
+            sanitized_style_rpr = _sanitize_rpr_elem(raw_st.find(_w("rPr")) if raw_st is not None else None, normalize_ascii=norm_ascii, fallback_east_asia="SimSun" if norm_ascii else None)
+            rpr_xml = _serialize_elem(sanitized_para_rpr) or _serialize_elem(sanitized_style_rpr)
+            effective_sid = st["style_id"] if uses_style else rec["pstyle"]
+            direct_override = (not uses_style) or _rpr_differs_from_style(sanitized_para_rpr, raw_st)
             role_map[role] = {
-                "style_id": st["style_id"],
-                "is_direct_formatted": not uses_style,
+                "style_id": effective_sid,
+                "is_direct_formatted": direct_override,
                 "sample_pPr_xml": ppr_xml,
                 "sample_rPr_xml": rpr_xml,
                 "source_note": f"{st_note}; {p_note}",
@@ -824,24 +1159,24 @@ def _analyze_paragraphs(
             role_map[role] = {
                 "style_id": st["style_id"],
                 "is_direct_formatted": False,
-                "sample_pPr_xml": _strip_sectpr_and_serialize(raw_st.find(_w("pPr")) if raw_st is not None else None),
-                "sample_rPr_xml": _serialize_elem(raw_st.find(_w("rPr")) if raw_st is not None else None),
+                "sample_pPr_xml": _strip_sectpr_and_serialize(raw_st.find(_w("pPr")) if raw_st is not None else None, normalize_ascii=norm_ascii),
+                "sample_rPr_xml": _serialize_elem(_sanitize_rpr_elem(raw_st.find(_w("rPr")) if raw_st is not None else None, normalize_ascii=norm_ascii)),
                 "source_note": st_note,
             }
         else:
             assert p_match is not None
             rec, p_note = p_match
             ps = rec["pstyle"]
-            ppr_xml = _strip_sectpr_and_serialize(rec["pPr"])
-            rpr_xml = _serialize_elem(rec["rPr"])
+            ppr_xml = _strip_sectpr_and_serialize(rec["pPr"], normalize_ascii=norm_ascii)
+            rpr_xml = _serialize_elem(_sanitize_rpr_elem(rec["rPr"], normalize_ascii=norm_ascii, fallback_east_asia="SimSun" if norm_ascii else None))
             if role in {"body", "abstract_body"}:
                 if ppr_xml is None:
-                    ppr_xml = _strip_sectpr_and_serialize(default_ppr)
+                    ppr_xml = _strip_sectpr_and_serialize(default_ppr, normalize_ascii=True)
                 if rpr_xml is None:
-                    rpr_xml = _serialize_elem(default_rpr)
+                    rpr_xml = _serialize_elem(_sanitize_rpr_elem(default_rpr, normalize_ascii=True))
             role_map[role] = {
                 "style_id": ps,
-                "is_direct_formatted": ps is None,
+                "is_direct_formatted": (ps is None) or (rpr_xml is not None),
                 "sample_pPr_xml": ppr_xml,
                 "sample_rPr_xml": rpr_xml,
                 "source_note": p_note,
@@ -987,38 +1322,45 @@ def _detect_table_style(body: ET.Element | None) -> dict | None:
     return None
 
 
-def inspect_template(target: str | Path) -> dict:
-    """Extract a TemplateProfile dictionary from a .docx file or unpacked directory."""
-    path = Path(target)
-    file_info, parts_bytes = _load_parts(path)
+def inspect_template(target: str | Path, convert_docx_out: str | Path | None = None) -> dict:
+    """Extract a TemplateProfile dictionary from a .doc/.dot/.dotx/.docx file or unpacked directory."""
+    orig_path = Path(target)
+    out_docx_path = Path(convert_docx_out) if convert_docx_out else None
+    prepared_path, tmp_cleanup = prepare_template_docx(orig_path, out_docx=out_docx_path)
+    try:
+        file_info, parts_bytes = _load_parts(prepared_path)
+        file_info["path"] = str(orig_path)
 
-    doc_bytes = parts_bytes.get("word/document.xml")
-    if doc_bytes is None:
-        raise ValueError(f"word/document.xml not found in {path}")
+        doc_bytes = parts_bytes.get("word/document.xml")
+        if doc_bytes is None:
+            raise ValueError(f"word/document.xml not found in {orig_path}")
 
-    doc_root = _parse_xml_bytes(doc_bytes)
-    body = doc_root.find(_w("body"))
+        doc_root = _parse_xml_bytes(doc_bytes)
+        body = doc_root.find(_w("body"))
 
-    rid_map = _parse_rels(parts_bytes.get("word/_rels/document.xml.rels"))
-    sections = _extract_sections(body, rid_map)
+        rid_map = _parse_rels(parts_bytes.get("word/_rels/document.xml.rels"))
+        sections = _extract_sections(body, rid_map)
 
-    styles, raw_styles, default_ppr, default_rpr = _parse_styles(
-        parts_bytes.get("word/styles.xml")
-    )
-    role_map, detected_seq_ids, furniture_and_slots = _analyze_paragraphs(
-        body, styles, raw_styles, default_ppr, default_rpr
-    )
-    detected_table_style = _detect_table_style(body)
+        styles, raw_styles, default_ppr, default_rpr = _parse_styles(
+            parts_bytes.get("word/styles.xml")
+        )
+        role_map, detected_seq_ids, furniture_and_slots = _analyze_paragraphs(
+            body, styles, raw_styles, default_ppr, default_rpr, sections=sections
+        )
+        detected_table_style = _detect_table_style(body)
 
-    return {
-        "file_info": file_info,
-        "sections": sections,
-        "styles": styles,
-        "role_map": role_map,
-        "detected_seq_ids": detected_seq_ids,
-        "detected_table_style": detected_table_style,
-        "furniture_and_slots": furniture_and_slots,
-    }
+        return {
+            "file_info": file_info,
+            "sections": sections,
+            "styles": styles,
+            "role_map": role_map,
+            "detected_seq_ids": detected_seq_ids,
+            "detected_table_style": detected_table_style,
+            "furniture_and_slots": furniture_and_slots,
+        }
+    finally:
+        if tmp_cleanup is not None:
+            tmp_cleanup.cleanup()
 
 
 def resolve_target_section(
@@ -1069,6 +1411,12 @@ def main() -> None:
         help="Output JSON path (default or '-' writes to stdout)",
     )
     parser.add_argument(
+        "--convert-docx",
+        dest="convert_docx",
+        default=None,
+        help="Optional path to write the normalized/converted .docx package (for .doc/.dot/.dotx templates)",
+    )
+    parser.add_argument(
         "--pretty",
         action="store_true",
         help="Pretty-print JSON with 2-space indentation",
@@ -1076,7 +1424,7 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        profile = inspect_template(args.target)
+        profile = inspect_template(args.target, convert_docx_out=args.convert_docx)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

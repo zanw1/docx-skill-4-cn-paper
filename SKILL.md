@@ -46,9 +46,13 @@ The user's file is the **sole formatting authority**. Preserve its styles, margi
    - Direct-formatted prototypes (`sample_pPr_xml` / `sample_rPr_xml`) — present when the template leaves paragraphs as `Normal` and applies fonts/spacing inline.
    - `detected_seq_ids`, `detected_table_style`, and `furniture_and_slots` (covers, TOC, headers/footers, `{{CONTENT}}` slots).
 2. **Choose the right execution mode**:
-   - **Full Markdown conversion into template**:
+   - **Full Markdown conversion into template** (`.doc`/`.dot`/`.dotx` auto-converted transparently):
      ```bash
-     node "$SKILL_DIR/scripts/md2docx.mjs" <input.md> <output.docx> --template <template.docx>
+     node "$SKILL_DIR/scripts/md2docx.mjs" <input.md> <output.docx> --template <template.docx_or_doc>
+     ```
+   - **Existing `.docx` manuscript → journal template migration** (preserves native OMML equations, SVG/PNG figures, tables, bilingual metadata, and `2 → 1 → 2` wide spans):
+     ```bash
+     python3 "$SKILL_DIR/scripts/migrate_docx_template.py" <source.docx> <output.docx> --template <template.docx_or_doc>
      ```
    - **Slot / section injection** (preserving cover pages, declarations, TOC, or back-matter):
      use `--anchor "<text>"` or `--replace-between "<start>" "<end>"` on `md2docx.mjs`.
@@ -94,7 +98,7 @@ The user's file is the **sole formatting authority**. Preserve its styles, margi
 
 | Task / Scenario | Command or Entry Point | Detailed Reference |
 |---|---|---|
-| Inspect `.docx`/`.dotx` template, pseudo-templates, slots, media cleanup | `inspect_template.py` / `md2docx.mjs --template` | [template-workflow.md](./references/template-workflow.md) |
+| Inspect `.doc`/`.dotx`/`.docx` template, slots, DOCX migration, media cleanup | `inspect_template.py` / `md2docx.mjs` / `migrate_docx_template.py` | [template-workflow.md](./references/template-workflow.md) |
 | Priority 2 JSON spec, Chinese font sizes (`pt`/half-pt), `createDocBuilder()` API, GB/T 7714 | `md2docx.mjs --config` / `new_doc.js` | [parametric-config-and-api.md](./references/parametric-config-and-api.md) |
 | Double-column papers, `2 → 1 → 2` continuous sections, wide figures, `columnSection()` | `md2docx.mjs --wide-figures` / `new_doc.js` | [double-column-and-layouts.md](./references/double-column-and-layouts.md) |
 | Surgical XML edits, 三线表, OMML formulas, redlines, comments, `wml.xsd` rules | `unpack.py` / `table.py` / `formula.py` / `comment.py` / `pack.py` | [ooxml-editing-and-redlines.md](./references/ooxml-editing-and-redlines.md) |

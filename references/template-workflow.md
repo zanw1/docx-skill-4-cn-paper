@@ -12,7 +12,7 @@ Run [`inspect_template.py`](../scripts/inspect_template.py) to extract the templ
 python3 "$SKILL_DIR/scripts/inspect_template.py" <template.docx> --json /tmp/template_profile.json
 ```
 
-> **`.dotx` templates**: Word template archives use `application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml` in `[Content_Types].xml`. `inspect_template.py` and `md2docx.mjs --template` handle template inspection/cloning, or you can convert `.dotx` → `.docx` first via [`soffice.py`](../scripts/office/soffice.py).
+> **`.doc` / `.dot` / `.dotx` templates**: Legacy binary `.doc`/`.dot` templates are transparently converted to normalized `.docx` via LibreOffice ([`soffice.py`](../scripts/office/soffice.py)), semicolon-joined font names (e.g. `宋体;SimSun`) are cleaned automatically, and `.dotx` template content types (`wordprocessingml.template.main+xml`) are rewritten to `.docx` main document types. Pass `--convert-docx <out.docx>` to save the converted package.
 
 ### JSON Output Schema
 
@@ -87,7 +87,20 @@ node "$SKILL_DIR/scripts/md2docx.mjs" paper.md output.docx \
 
 ---
 
-## 5. Template Hygiene & Relationship Pruning
+## 5. Lossless `.docx` → Journal Template Migration (`migrate_docx_template.py`)
+
+When migrating an already-written academic `.docx` manuscript (containing native Word `<m:oMath>` equations, dual SVG+PNG `<w:drawing>` figures, algorithm boxes, or multi-column tables) into another journal's `.doc`/`.dotx`/`.docx` template, use [`migrate_docx_template.py`](../scripts/migrate_docx_template.py):
+
+```bash
+python3 "$SKILL_DIR/scripts/migrate_docx_template.py" <source.docx> <output.docx> \
+  --template <journal_template.doc_or_docx> [--wide-tables auto|true|false]
+```
+
+It preserves all native `<m:oMath>` equations and SVG/PNG figures, remaps relationships cleanly, updates template running headers and first-page funding/corresponding-author footers, and rescales figures/tables/formula tabs to the inspected single-column or `2 → 1 → 2` full-page widths before packing and validating via [`pack.py`](../scripts/office/pack.py).
+
+---
+
+## 6. Template Hygiene & Relationship Pruning
 
 When replacing sample content inside a user's template:
 

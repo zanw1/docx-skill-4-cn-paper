@@ -64,6 +64,7 @@ const MEDIA_MIME_TYPES = {
   bmp: 'image/bmp',
   tiff: 'image/tiff',
   tif: 'image/tiff',
+  svg: 'image/svg+xml',
   wmf: 'image/x-wmf',
   emf: 'image/x-emf',
 };
@@ -980,18 +981,17 @@ function hasNumPrInRole(profile, role) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function runTemplateInjection(parsedDoc, templatePath, outputPath, cliOpts) {
-  const profileJson = runPythonScript(
-    'scripts/inspect_template.py',
-    [templatePath, '--json', '-'],
-    { needLxml: false }
-  );
-  const profile = JSON.parse(profileJson);
-
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md2docx-'));
   try {
     const copyPath = path.join(tmpDir, 'template.docx');
     const unpackedDir = path.join(tmpDir, 'unpacked');
-    fs.copyFileSync(templatePath, copyPath);
+
+    const profileJson = runPythonScript(
+      'scripts/inspect_template.py',
+      [templatePath, '--convert-docx', copyPath, '--json', '-'],
+      { needLxml: false }
+    );
+    const profile = JSON.parse(profileJson);
 
     runPythonScript(
       'scripts/office/unpack.py',
@@ -1067,6 +1067,7 @@ function runTemplateInjection(parsedDoc, templatePath, outputPath, cliOpts) {
     let keepBeforeNodes = [];
     let keepAfterNodes = [];
     let stripFrontMatterBlocks = false;
+    let journalFrontSectPrXml = null;
 
     if (cliOpts.replaceBetween) {
       const [startText, endText] = cliOpts.replaceBetween;
@@ -1113,14 +1114,16 @@ function runTemplateInjection(parsedDoc, templatePath, outputPath, cliOpts) {
       const hasCoverSect = frontNodes.some((n) => /<w:sectPr\b/.test(serializeNodes([n])));
       const hasCoverArt = frontNodes.some((n) => /<w:(?:tbl|drawing|pict)\b/.test(serializeNodes([n])));
 
-      if (hasCoverSect || hasCoverArt) {
+      if (hasCoverSect && !hasCoverArt && parsedDoc.hasFrontMatterContent && sections.length >= 2 && (sections[0].columns?.count || 1) === 1 && targetSectionIdx > 0) {
+        // Journal 1-col front-matter exemplar -> 2-col body: replace exemplar front-matter cleanly while preserving Section 0 sectPr boundary
+        keepBeforeNodes = [];
+        journalFrontSectPrXml = sections[0].sectPr_xml || null;
+      } else if (hasCoverSect || hasCoverArt) {
         // Multi-section thesis/cover template: preserve cover & front-matter intact
         keepBeforeNodes = frontNodes;
         if (cliOpts.toc === 'false') {
           keepBeforeNodes = keepBeforeNodes.filter((n) => !/<w:instrText[^>]*>[^<]*\bTOC\b/.test(serializeNodes([n])));
         }
-        // If Markdown starts with title/abstract/keywords and template cover already holds them, or keep MD abstract?
-        // Only strip MD title/author if template front-matter already has cover + title before body_start!
         stripFrontMatterBlocks = false;
       } else if (bodyStartChildIdx > 0 && !parsedDoc.hasFrontMatterContent) {
         // Body-only markdown injected into template that has title/abstract/TOC
@@ -1290,6 +1293,8 @@ function runTemplateInjection(parsedDoc, templatePath, outputPath, cliOpts) {
     };
 
     let tocEmitted = false;
+    let journalSectBreakEmitted = false;
+    const frontMatterTypes = new Set(['title', 'author', 'abstract_heading', 'abstract_body', 'keywords']);
     const effectiveWantToc =
       cliOpts.toc === 'true' ||
       (cliOpts.toc === 'auto' && Boolean(profile.furniture_and_slots?.has_toc));
@@ -1302,7 +1307,14 @@ function runTemplateInjection(parsedDoc, templatePath, outputPath, cliOpts) {
       }
 
       const blk = blocks[bi];
-      if (stripFrontMatterBlocks && ['title', 'author', 'abstract_heading', 'abstract_body', 'keywords'].includes(blk.type)) {
+      if (journalFrontSectPrXml && !journalSectBreakEmitted && !frontMatterTypes.has(blk.type)) {
+        emittedItems.push({
+          isParagraph: true,
+          xml: `<w:p><w:pPr><w:ind w:firstLine="0"/>${journalFrontSectPrXml}</w:pPr></w:p>`,
+        });
+        journalSectBreakEmitted = true;
+      }
+      if (stripFrontMatterBlocks && frontMatterTypes.has(blk.type)) {
         continue;
       }
 
@@ -1850,12 +1862,12 @@ function runTemplateInjection(parsedDoc, templatePath, outputPath, cliOpts) {
       }
     }
 
-    // Repack + validate loudly via scripts/office/pack.py
+    // Repack + validate loudly via scripts/office/pack.py (use normalized copyPath as --original)
     const outAbs = path.resolve(outputPath);
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
     runPythonScript(
       'scripts/office/pack.py',
-      [unpackedDir, outAbs, '--original', path.resolve(templatePath)],
+      [unpackedDir, outAbs, '--original', copyPath],
       { needLxml: true }
     );
   } finally {
