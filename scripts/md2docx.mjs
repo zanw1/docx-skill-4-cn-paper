@@ -164,43 +164,80 @@ function parseCliArgs(argv) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Python Runner Detection (bare python3 vs uv run --with lxml --with defusedxml)
+// Python Runner Detection (cross-platform python3/python/py vs uv run)
 // ─────────────────────────────────────────────────────────────────────────────
+
+let _cachedBasePython = null;
+function getBasePythonCommand() {
+  if (_cachedBasePython) return _cachedBasePython;
+  const candidates = process.platform === 'win32'
+    ? [
+        { cmd: 'python', prefixArgs: [] },
+        { cmd: 'py', prefixArgs: ['-3'] },
+        { cmd: 'python3', prefixArgs: [] },
+      ]
+    : [
+        { cmd: 'python3', prefixArgs: [] },
+        { cmd: 'python', prefixArgs: [] },
+      ];
+
+  for (const cand of candidates) {
+    try {
+      execFileSync(
+        cand.cmd,
+        [...cand.prefixArgs, '-c', 'import sys; assert sys.version_info[0] == 3'],
+        { stdio: 'ignore' }
+      );
+      _cachedBasePython = cand;
+      return _cachedBasePython;
+    } catch {
+      // Try next candidate (rejects missing binaries, Python 2, and Windows Store alias stubs)
+    }
+  }
+  throw new Error(
+    'Python 3 executable not found on PATH. Install Python 3.10+ (or ensure python/py/python3 is on PATH).'
+  );
+}
 
 let _cachedPythonRunner = null;
 function getPythonRunner() {
   if (_cachedPythonRunner) return _cachedPythonRunner;
+  const base = getBasePythonCommand();
   try {
-    execFileSync('python3', ['-c', 'import lxml, defusedxml'], { stdio: 'ignore' });
-    _cachedPythonRunner = { cmd: 'python3', prefixArgs: [] };
+    execFileSync(base.cmd, [...base.prefixArgs, '-c', 'import lxml, defusedxml'], {
+      stdio: 'ignore',
+    });
+    _cachedPythonRunner = base;
     return _cachedPythonRunner;
   } catch {
-    try {
-      execFileSync('uv', ['--version'], { stdio: 'ignore' });
-      _cachedPythonRunner = {
-        cmd: 'uv',
-        prefixArgs: ['run', '--with', 'lxml', '--with', 'defusedxml', 'python3'],
-      };
-      return _cachedPythonRunner;
-    } catch {
-      _cachedPythonRunner = { cmd: 'python3', prefixArgs: [] };
-      return _cachedPythonRunner;
+    if (process.env.DOCX_DISABLE_UV !== '1') {
+      try {
+        execFileSync('uv', ['--version'], { stdio: 'ignore' });
+        _cachedPythonRunner = {
+          cmd: 'uv',
+          prefixArgs: ['run', '--with', 'lxml', '--with', 'defusedxml', 'python'],
+        };
+        return _cachedPythonRunner;
+      } catch {
+        // uv not available; fall back to base Python (uses stdlib xml fallbacks)
+      }
     }
+    _cachedPythonRunner = base;
+    return _cachedPythonRunner;
   }
 }
 
 function runPythonScript(scriptRelPath, args, { needLxml = true } = {}) {
   const scriptPath = path.join(SKILL_ROOT, scriptRelPath);
-  if (!needLxml) {
-    return execFileSync('python3', [scriptPath, ...args], {
-      encoding: 'utf8',
-      maxBuffer: 50 * 1024 * 1024,
-    });
-  }
-  const runner = getPythonRunner();
+  const runner = needLxml ? getPythonRunner() : getBasePythonCommand();
   return execFileSync(runner.cmd, [...runner.prefixArgs, scriptPath, ...args], {
     encoding: 'utf8',
     maxBuffer: 50 * 1024 * 1024,
+    env: {
+      ...process.env,
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8',
+    },
   });
 }
 
@@ -766,7 +803,12 @@ const SETTINGS_ORDER = [
   'w:savePreviewPicture', 'w:doNotValidateAgainstSchema', 'w:saveInvalidXml',
   'w:ignoreMixedContent', 'w:alwaysShowPlaceholderText', 'w:doNotDemarcateInvalidXml',
   'w:saveXmlDataOnly', 'w:useXSLTWhenSaving', 'w:saveThroughXslt', 'w:showXMLTags',
-  'w:alwaysMergeEmptyNamespace', 'w:updateFields',
+  'w:alwaysMergeEmptyNamespace', 'w:updateFields', 'w:hdrShapeDefaults',
+  'w:footnotePr', 'w:endnotePr', 'w:compat', 'w:docVars', 'w:rsids',
+  'm:mathPr', 'w:attachedSchema', 'w:themeFontLang', 'w:clrSchemeMapping',
+  'w:doNotIncludeSubdocsInStats', 'w:doNotAutoCompressPictures', 'w:forceUpgrade',
+  'w:captions', 'w:readModeInkLockDown', 'w:smartTagType', 'sl:schemaLibrary',
+  'w:shapeDefaults', 'w:doNotEmbedSmartTags', 'w:decimalSymbol', 'w:listSeparator',
 ];
 
 function parseInnerPropChildren(propXml, rootTag) {
@@ -1846,15 +1888,23 @@ function runTemplateInjection(parsedDoc, templatePath, outputPath, cliOpts) {
           return t && t !== 'w:updateFields';
         });
         const ufIdx = SETTINGS_ORDER.indexOf('w:updateFields');
-        let insertAt = kids.length;
+        let insertAt = -1;
+        let lastPreIdx = -1;
         for (let i = 0; i < kids.length; i++) {
           const t = tagNameOf(kids[i]);
           if (!t) continue;
           const ord = SETTINGS_ORDER.indexOf(t);
-          if (ord === -1 || ord > ufIdx) {
+          if (ord === -1) continue;
+          if (ord > ufIdx) {
             insertAt = i;
             break;
           }
+          if (ord < ufIdx) {
+            lastPreIdx = i;
+          }
+        }
+        if (insertAt === -1) {
+          insertAt = lastPreIdx >= 0 ? lastPreIdx + 1 : kids.length;
         }
         kids.splice(insertAt, 0, { 'w:updateFields': [], ':@': { '@_w:val': 'true' } });
         sRoot['w:settings'] = kids;

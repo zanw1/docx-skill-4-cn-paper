@@ -17,12 +17,16 @@ import io
 import json
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+
+try:
+    from office.office_backend import BACKEND_CHOICES, convert_to_docx
+except ImportError:
+    from scripts.office.office_backend import BACKEND_CHOICES, convert_to_docx
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -189,8 +193,12 @@ EXTRA_CONTENT_TYPES = {
 }
 
 
-def prepare_template_docx(target: Path, out_docx: Path | None = None) -> tuple[Path, tempfile.TemporaryDirectory | None]:
-    """Ensure *target* is a clean .docx file (auto-converting .doc/.dot/.dotx via soffice if needed).
+def prepare_template_docx(
+    target: Path,
+    out_docx: Path | None = None,
+    backend: str = "auto",
+) -> tuple[Path, tempfile.TemporaryDirectory | None]:
+    """Ensure *target* is a clean .docx file (auto-converting .doc/.dot/.dotx via Office backend if needed).
 
     Sanitizes LibreOffice semicolon font names, .dotx content-types, and missing media content-type
     declarations. If *out_docx* is provided, writes the normalized .docx archive there.
@@ -205,21 +213,13 @@ def prepare_template_docx(target: Path, out_docx: Path | None = None) -> tuple[P
 
     needs_soffice = target.suffix.lower() in {".doc", ".dot"} or not zipfile.is_zipfile(target)
     if needs_soffice:
-        soffice_py = Path(__file__).resolve().parent / "office" / "soffice.py"
-        conv_dir = tmp_dir / "conv"
-        conv_dir.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(
-            [sys.executable, str(soffice_py), "--headless", "--convert-to", "docx", "--outdir", str(conv_dir), str(target)],
-            capture_output=True,
-            text=True,
-        )
-        converted = sorted(conv_dir.glob("*.docx"))
-        if res.returncode != 0 or not converted:
+        conv_docx = tmp_dir / "converted.docx"
+        try:
+            convert_to_docx(target, conv_docx, backend=backend, timeout=120)
+        except Exception as e:
             tmp_dir_obj.cleanup()
-            raise RuntimeError(
-                f"Failed to convert {target} to .docx via LibreOffice: {(res.stderr or res.stdout).strip()}"
-            )
-        src_docx = converted[0]
+            raise RuntimeError(f"Failed to convert {target} to .docx: {e}") from e
+        src_docx = conv_docx
     else:
         src_docx = target
 
@@ -1322,11 +1322,15 @@ def _detect_table_style(body: ET.Element | None) -> dict | None:
     return None
 
 
-def inspect_template(target: str | Path, convert_docx_out: str | Path | None = None) -> dict:
+def inspect_template(
+    target: str | Path,
+    convert_docx_out: str | Path | None = None,
+    backend: str = "auto",
+) -> dict:
     """Extract a TemplateProfile dictionary from a .doc/.dot/.dotx/.docx file or unpacked directory."""
     orig_path = Path(target)
     out_docx_path = Path(convert_docx_out) if convert_docx_out else None
-    prepared_path, tmp_cleanup = prepare_template_docx(orig_path, out_docx=out_docx_path)
+    prepared_path, tmp_cleanup = prepare_template_docx(orig_path, out_docx=out_docx_path, backend=backend)
     try:
         file_info, parts_bytes = _load_parts(prepared_path)
         file_info["path"] = str(orig_path)
@@ -1421,10 +1425,20 @@ def main() -> None:
         action="store_true",
         help="Pretty-print JSON with 2-space indentation",
     )
+    parser.add_argument(
+        "--backend",
+        choices=BACKEND_CHOICES,
+        default="auto",
+        help="Office backend for legacy .doc/.dot conversion (default: auto)",
+    )
     args = parser.parse_args()
 
     try:
-        profile = inspect_template(args.target, convert_docx_out=args.convert_docx)
+        profile = inspect_template(
+            args.target,
+            convert_docx_out=args.convert_docx,
+            backend=args.backend,
+        )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

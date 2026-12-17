@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import os
 import re
 import shutil
 import subprocess
@@ -743,6 +744,7 @@ def _restructure_table(
 
 def _run_pack_and_validate(unpacked_dir: Path, output_docx: Path, original_docx: Path) -> None:
     pack_py = SCRIPT_DIR / "office" / "pack.py"
+    base_args = [str(pack_py), str(unpacked_dir), str(output_docx), "--original", str(original_docx)]
     try:
         subprocess.run(
             [sys.executable, "-c", "import lxml, defusedxml"],
@@ -750,11 +752,16 @@ def _run_pack_and_validate(unpacked_dir: Path, output_docx: Path, original_docx:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        cmd = [sys.executable, str(pack_py), str(unpacked_dir), str(output_docx), "--original", str(original_docx)]
+        cmd = [sys.executable, *base_args]
     except subprocess.CalledProcessError:
-        cmd = ["uv", "run", "--with", "lxml", "--with", "defusedxml", "python3", str(pack_py), str(unpacked_dir), str(output_docx), "--original", str(original_docx)]
+        uv_bin = None if os.environ.get("DOCX_DISABLE_UV") == "1" else shutil.which("uv")
+        if uv_bin:
+            cmd = [uv_bin, "run", "--with", "lxml", "--with", "defusedxml", "python", *base_args]
+        else:
+            cmd = [sys.executable, *base_args]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if res.stdout:
         print(res.stdout.rstrip())
     if res.returncode != 0 or "Error" in (res.stdout or "") or "FAILED" in (res.stdout or ""):
@@ -1636,7 +1643,8 @@ def migrate_docx_to_template(
                     "hdrShapeDefaults", "footnotePr", "endnotePr", "compat", "docVars",
                     "rsids", "mathPr", "attachedSchema", "themeFontLang", "clrSchemeMapping",
                     "doNotIncludeSubdocsInStats", "doNotAutoCompressPictures", "forceUpgrade",
-                    "captions", "readModeInkLockDown", "smartTagType",
+                    "captions", "readModeInkLockDown", "smartTagType", "schemaLibrary",
+                    "shapeDefaults", "doNotEmbedSmartTags", "decimalSymbol", "listSeparator",
                 }
                 insert_idx = len(s_root)
                 for si, s_child in enumerate(list(s_root)):

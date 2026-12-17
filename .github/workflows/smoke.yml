@@ -1,0 +1,89 @@
+name: Smoke Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install Node.js dependencies
+        run: npm ci
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test (clean Python without lxml/defusedxml/uv)
+        env:
+          DOCX_DISABLE_UV: "1"
+        run: npm test
+
+      - name: Install Python validation dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Smoke test (full XSD validation)
+        env:
+          DOCX_REQUIRE_XSD: "1"
+        run: npm test
+
+  render-smoke-ubuntu:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install Node.js dependencies
+        run: npm ci
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install LibreOffice, Poppler, and Python packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libreoffice-writer poppler-utils
+          python -m pip install -r requirements.txt pypdfium2 pillow
+
+      - name: Run Tier 1 + Tier 2 render smoke tests (Poppler)
+        env:
+          DOCX_REQUIRE_XSD: "1"
+          DOCX_RUN_RENDER_TEST: "1"
+        run: npm test
+
+      - name: Verify pypdfium2 PDF->PNG fallback directly
+        run: |
+          tmp_dir="$(mktemp -d)"
+          python scripts/render_docx.py "example/markdown论文/测试论文.docx" \
+            --output-dir "$tmp_dir" \
+            --pdf-renderer pypdfium2 \
+            --keep-pdf
+          test -s "$tmp_dir/page-01.png"
+          test -s "$tmp_dir/测试论文.pdf"
+          rm -rf "$tmp_dir"

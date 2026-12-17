@@ -95,6 +95,8 @@ def latex_to_omml(latex: str) -> str:
                 ["pandoc", str(md_path), "-o", str(docx_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         except FileNotFoundError as e:
             raise RuntimeError(
@@ -142,6 +144,8 @@ def batch_latex_to_omml(latex_list: list[str]) -> list[str]:
                 ["pandoc", str(md_path), "-o", str(docx_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         except FileNotFoundError as e:
             raise RuntimeError(

@@ -1,0 +1,8 @@
+# Strict OOXML XSD validation & safe XML parsing (used by scripts/office/validate.py, pack.py, unpack.py)
+defusedxml>=0.7.1
+lxml>=5.0.0
+
+# Optional: pure-Python PDF -> PNG rasterization fallback for scripts/render_docx.py
+# when Poppler (pdftoppm) is not installed (recommended on Windows):
+# pypdfium2>=4.30.0
+# pillow>=10.0.0

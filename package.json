@@ -2,6 +2,9 @@
   "name": "docx-editor-cn",
   "version": "2.0.0",
   "description": "Template-first Chinese academic Word (.docx) creation, Markdown-to-DOCX conversion, and OOXML editing skill",
+  "scripts": {
+    "test": "node --test tests/smoke.mjs"
+  },
   "license": "MIT",
   "dependencies": {
     "docx": "^9.6.1",

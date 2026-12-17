@@ -36,27 +36,36 @@ def find_soffice_binary() -> str:
             f"SOFFICE_BIN={env_bin!r} does not point to an executable LibreOffice binary."
         )
 
-    for candidate in ("soffice", "libreoffice"):
+    search_names = ("soffice.com", "soffice", "libreoffice") if sys.platform == "win32" else ("soffice", "libreoffice")
+    for candidate in search_names:
         found = shutil.which(candidate)
         if found:
             return found
 
-    mac_path = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
-    if mac_path.is_file():
-        return str(mac_path)
+    if sys.platform == "darwin":
+        mac_path = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+        if mac_path.is_file():
+            return str(mac_path)
 
-    win_candidates = [
-        Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
-        Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"),
-    ]
-    for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
-        base = os.environ.get(env_key)
-        if base:
-            win_candidates.append(Path(base) / "LibreOffice" / "program" / "soffice.exe")
+    if sys.platform == "win32":
+        win_dirs = [
+            Path(r"C:\Program Files\LibreOffice\program"),
+            Path(r"C:\Program Files (x86)\LibreOffice\program"),
+        ]
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+            base = os.environ.get(env_key)
+            if base:
+                win_dirs.append(Path(base) / "LibreOffice" / "program")
 
-    for win_path in win_candidates:
-        if win_path.is_file():
-            return str(win_path)
+        seen_dirs: set[Path] = set()
+        for win_dir in win_dirs:
+            if win_dir in seen_dirs:
+                continue
+            seen_dirs.add(win_dir)
+            for exe_name in ("soffice.com", "soffice.exe"):
+                win_path = win_dir / exe_name
+                if win_path.is_file():
+                    return str(win_path)
 
     raise FileNotFoundError(
         "LibreOffice (soffice) was not found. Install LibreOffice or set SOFFICE_BIN:\n"
@@ -68,11 +77,11 @@ def find_soffice_binary() -> str:
 
 def get_soffice_env() -> dict:
     env = os.environ.copy()
-    env["SAL_USE_VCLPLUGIN"] = "svp"
-
-    if sys.platform.startswith("linux") and _needs_shim():
-        shim = _ensure_shim()
-        env["LD_PRELOAD"] = str(shim)
+    if sys.platform.startswith("linux"):
+        env["SAL_USE_VCLPLUGIN"] = "svp"
+        if _needs_shim():
+            shim = _ensure_shim()
+            env["LD_PRELOAD"] = str(shim)
 
     return env
 
@@ -101,7 +110,7 @@ def _ensure_shim() -> Path:
         return _SHIM_SO
 
     src = Path(tempfile.gettempdir()) / "lo_socket_shim.c"
-    src.write_text(_SHIM_SOURCE)
+    src.write_text(_SHIM_SOURCE, encoding="utf-8")
     subprocess.run(
         ["gcc", "-shared", "-fPIC", "-o", str(_SHIM_SO), str(src), "-ldl"],
         check=True,

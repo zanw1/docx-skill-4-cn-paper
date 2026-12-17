@@ -51,7 +51,7 @@
 ### 🔍 手术级 OOXML 编辑与双保险 QA
 - 继承自 [anthropics/skills](https://github.com/anthropics/skills) `docx` 的 [`scripts/office/`](./scripts/office/) 底层工具链（解包、打包、XSD 校验、修订校验）
 - [`table.py`](./scripts/table.py) / [`formula.py`](./scripts/formula.py) 自适应栏宽与模板题注样式，支持修订跟踪与批注
-- [`render_docx.py`](./scripts/render_docx.py) 调用 LibreOffice + Poppler 输出逐页 PNG，完成交付前视觉排版验收
+- [`render_docx.py`](./scripts/render_docx.py) 自动调度 Windows 原生 **Word / WPS COM** 或 **LibreOffice** + **Poppler / `pypdfium2`** 输出逐页 PNG，完成交付前视觉排版初筛与自检
 
 </td>
 </tr>
@@ -238,7 +238,10 @@ docx-editor-cn/
 ├── SKILL.md                             ← Agent Skill 主入口（Template-First v2.0 指令）
 ├── README.md                            ← 项目说明文档
 ├── LICENSE.txt                          ← MIT 许可证
-├── package.json                         ← Node.js 依赖清单
+├── package.json                         ← Node.js 依赖清单与 `npm test` 冒烟测试入口
+├── requirements.txt                     ← Python 依赖清单（`defusedxml` / `lxml`）
+├── tests/
+│   └── smoke.mjs                        ← 跨平台 AST / 模板注入 / OOXML 校验冒烟测试
 ├── references/                          ← 渐进式披露专题参考文档
 │   ├── template-workflow.md             ← 模板自省、伪模板与槽位替换
 │   ├── parametric-config-and-api.md     ← JSON 配置、中文字号表与 Builder API
@@ -249,18 +252,19 @@ docx-editor-cn/
 │   ├── md2docx.mjs                      ← 零 Token Markdown → DOCX 一键转换 CLI
 │   ├── omml.js                          ← temml + mathml2omml 原生公式转换器
 │   ├── new_doc.js                       ← createDocBuilder() 参数化文档构建器
-│   ├── render_docx.py                   ← DOCX → PDF → PNG 视觉 QA 渲染脚本
+│   ├── render_docx.py                   ← DOCX → PDF → PNG 视觉 QA 渲染脚本（Word/WPS COM / LibreOffice + Poppler / pypdfium2）
 │   ├── formula.py                       ← 自适应栏宽/SEQ 批量公式 XML 插入
 │   ├── table.py                         ← 自适应栏宽/对齐三线表 XML 插入
 │   ├── comment.py                       ← 批注与嵌套回复 XML 工具
-│   ├── accept_changes.py                ← LibreOffice 批量接受修订
+│   ├── accept_changes.py                ← 批量接受修订（Word/WPS COM / LibreOffice）
 │   ├── mathml-to-docx.js                ← 兼容层 MathML → docx-js 转换器
 │   ├── templates/                       ← 批注与人员 XML 模板
 │   └── office/                          ← 源自 anthropics/skills 的 OOXML 底层引擎
 │       ├── unpack.py                    ← DOCX 解包与弯引号转义
 │       ├── pack.py                      ← 自动修复与 XSD 校验打包
 │       ├── validate.py                  ← 独立 XSD 与修订一致性校验
-│       ├── soffice.py                   ← macOS / Linux 沙箱 LibreOffice 封装
+│       ├── office_backend.py            ← 跨平台 Office 后端路由（Windows COM / LibreOffice）
+│       ├── soffice.py                   ← macOS / Linux / Windows LibreOffice 封装
 │       ├── helpers/                     ← Run 合并与 Redline 简化
 │       ├── schemas/                     ← ISO/IEC 29500-4 & MS OOXML XSD
 │       └── validators/                  ← DOCXSchemaValidator / RedliningValidator
@@ -277,14 +281,25 @@ docx-editor-cn/
   ```bash
   npm install
   ```
-- **Python 3.10+**：核心 XML 脚本仅依赖标准库；使用 `uv`（或安装 `lxml`、`defusedxml`）即可运行严格 XSD 校验：
+- **Python 3.10+**：基础 XML 读写在无第三方包时可自动降级至标准库；若需完整的 `defusedxml` 安全解析与严格 OOXML XSD 校验，请安装 [`requirements.txt`](./requirements.txt) 或使用 `uv`：
   ```bash
-  uv run --with lxml --with defusedxml python3 scripts/office/validate.py output.docx
+  # 普通 Python 环境（Windows / macOS / Linux 通用）
+  pip install -r requirements.txt
+
+  # 或使用 uv 免预装直接运行严格 XSD 校验
+  uv run --with lxml --with defusedxml python scripts/office/validate.py output.docx
   ```
-- **可选（视觉 QA / `.doc` 转换 / 接受修订）**：
-  - LibreOffice（`soffice`）：旧版 `.doc` 转 `.docx`、PDF 渲染、接受全部修订
-  - Poppler（`pdftoppm`）：将渲染 PDF 转为逐页 PNG 进行视觉核查
-  - Pandoc：快速提取带修订标记的纯文本/Markdown（`formula.py` 默认走 OMML 转换管线，Pandoc 可作辅助对照）
+- **视觉 QA / `.doc` 转换 / 接受修订（跨平台方案）**：
+  - **Windows（本机已安装 Microsoft Word 或 WPS Office）**：[`office_backend.py`](./scripts/office/office_backend.py) 自动通过无依赖 PowerShell 调用 Word / WPS COM 接口完成 `.doc → .docx`、更新字段后内存导出 PDF（不改写原 `.docx` OOXML 结构）及接受修订；PDF 转 PNG 若无 Poppler，只需安装纯 Python 依赖 `pip install pypdfium2 pillow`（或安装 Poppler：`winget install --id oschwartz10612.Poppler -e`）。
+  - **Windows（未安装 Office）/ macOS / Linux**：
+    - LibreOffice（`soffice`）：macOS `brew install --cask libreoffice` · Ubuntu `sudo apt-get install -y libreoffice` · Windows `winget install TheDocumentFoundation.LibreOffice`
+    - Poppler（`pdftoppm`）：macOS `brew install poppler` · Ubuntu `sudo apt-get install -y poppler-utils` · Windows `winget install --id oschwartz10612.Poppler -e`（或用 `pip install pypdfium2 pillow` 替代）
+  - **Pandoc（可选）**：仅在使用 `scripts/formula.py` 对既有 `unpacked/` 目录进行外科手术式插入公式时依赖 `pandoc` CLI（默认 `md2docx.mjs` 与 `omml.js` 管线完全内置本地 `temml` + `mathml2omml`，无需安装 Pandoc）。
+  - > **渲染验收提示**：LibreOffice 的排版度量（中文文档网格 `docGrid`、双栏 `2 → 1 → 2` 连续分节、公式行高及字体替代）与目标 Microsoft Word / WPS 存在差异；LibreOffice PNG 仅用于自动化初筛，最终提交前请务必在目标 Word / WPS（或直接使用 Windows Word/WPS COM 渲染结果）中复核并导出终稿 PDF。
+- **自动化冒烟测试**：
+  ```bash
+  npm test
+  ```
 
 ---
 

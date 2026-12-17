@@ -43,7 +43,7 @@ To produce a clean copy with all tracked changes accepted (requires LibreOffice)
 python3 "$SKILL_DIR/scripts/accept_changes.py" reviewed.docx clean.docx
 ```
 
-> **Note**: [`scripts/office/soffice.py`](../scripts/office/soffice.py) handles LibreOffice invocation across both macOS and sandboxed Linux environments.
+> **Note**: [`scripts/office/office_backend.py`](../scripts/office/office_backend.py) and [`scripts/office/soffice.py`](../scripts/office/soffice.py) handle Windows Word/WPS COM fallback as well as LibreOffice across Windows, macOS, and sandboxed Linux environments. For plain Python environments without `uv`, install [`requirements.txt`](../requirements.txt) (`pip install -r requirements.txt`).
 
 ---
 

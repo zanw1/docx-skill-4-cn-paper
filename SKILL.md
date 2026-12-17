@@ -23,8 +23,9 @@ test -d "$SKILL_DIR/node_modules" || npm install --prefix "$SKILL_DIR"
 ```
 
 - **NEVER** recommend or run `npm install -g docx` — dependencies are self-contained in [package.json](./package.json).
-- **Python tooling**: Standard library handles XML unpacking/table/formula insertion; strict XSD validation uses `uv run --with lxml --with defusedxml` (or Python 3 with `lxml` + `defusedxml`).
-- **Visual QA & Legacy `.doc`**: LibreOffice (`soffice`, wrapped by [soffice.py](./scripts/office/soffice.py)) + `pdftoppm` (Poppler) render pages to images for visual verification.
+- **Python tooling**: Standard library handles XML fallback when `defusedxml`/`lxml` are absent, and [`requirements.txt`](./requirements.txt) declares the full validation stack (`defusedxml`, `lxml`). Install once with `pip install -r "$SKILL_DIR/requirements.txt"` (or use `uv run --with lxml --with defusedxml python ...` — note Windows systems typically use `python` or `py -3` rather than `python3`).
+- **Visual QA & Legacy `.doc`**: [`office_backend.py`](./scripts/office/office_backend.py) automatically selects **Microsoft Word COM → WPS COM → LibreOffice** on Windows and **LibreOffice** (`soffice.py`) on macOS/Linux (override with `--backend auto|word|wps|libreoffice`). [`render_docx.py`](./scripts/render_docx.py) renders PDF pages to PNG via Poppler `pdftoppm` or falls back automatically to pure-Python `pypdfium2` + `Pillow` (`--pdf-renderer auto|pdftoppm|pypdfium2`).
+  - Note: in PowerShell on Windows, inspect `$env:TEMP` instead of `/tmp` when choosing temporary output paths.
 
 ---
 
@@ -211,21 +212,28 @@ Never deliver a generated or edited `.docx` without passing both checks:
 
 1. **Structural & Schema Validation**:
    ```bash
-   uv run --with lxml --with defusedxml python3 "$SKILL_DIR/scripts/office/validate.py" output.docx
-   # When validating tracked changes against an original under a custom author:
-   uv run --with lxml --with defusedxml python3 "$SKILL_DIR/scripts/office/validate.py" \
-     unpacked/ --original original.docx --author "<AuthorName>"
+   # Plain Python (after `pip install -r "$SKILL_DIR/requirements.txt"`) or via `uv`:
+   uv run --with lxml --with defusedxml python "$SKILL_DIR/scripts/office/validate.py" output.docx
+
+   # For --template / migration outputs or tracked-change checks, pass --original so
+   # pre-existing template styles.xml/settings.xml quirks (e.g. from Word 2010) do not cause false failures:
+   uv run --with lxml --with defusedxml python "$SKILL_DIR/scripts/office/validate.py" \
+     output.docx --original template.docx --author "<AuthorName>"
    ```
-   Confirm exit code `0` (`All validations PASSED!`). If `uv` is unavailable, run `python3 "$SKILL_DIR/scripts/office/validate.py" ...`.
+   Confirm exit code `0` (`All validations PASSED!`). If `uv` is unavailable, run `python "$SKILL_DIR/scripts/office/validate.py" ...` (or `python3` on macOS/Linux).
    - *If validation fails*: check `<w:pPr>`/`<w:tcPr>` element order, missing `xml:space="preserve"` on `<w:t>`, dangling `r:embed` media links after template edits, or `--author` mismatch in `RedliningValidator`.
+   - *Word Save & Field-Update Trade-off*: Microsoft Word (especially Word 2010) re-serializes `styles.xml`/`settings.xml` on Save and can reintroduce strict ISO/IEC 29500-4 XSD element-order issues. Keep Python/OOXML edits and `validate.py` **last**. For PDF visual QA via Windows COM, `render_docx.py` updates fields/TOCs in memory, exports PDF, and closes **without saving** the `.docx`. If your delivered `.docx` contains a TOC or `SEQ`/`REF`/`PAGEREF` fields, either leave `<w:updateFields w:val="true"/>` for Word to refresh on open (note: Word prompts the reader and non-Word previewers may show unpopulated TOCs) or update and save in Word and validate against the pre-save copy via `--original`.
 
 2. **Visual Page Render & Inspection**:
    ```bash
    python3 "$SKILL_DIR/scripts/render_docx.py" output.docx --output-dir /tmp/docx_qa_pages
+   # Windows PowerShell (uses local Word/WPS COM -> LibreOffice + pdftoppm -> pypdfium2 automatically):
+   # python "$SKILL_DIR\scripts/render_docx.py" output.docx --output-dir "$env:TEMP\docx_qa_pages"
    ```
-   Read the rendered PNG pages (`read_file` on `/tmp/docx_qa_pages/*.png`) to verify:
+   Read the rendered PNG pages (`read_file` on `/tmp/docx_qa_pages/*.png` or `$env:TEMP\docx_qa_pages\*.png`) to verify:
    - Complex equations (`\sum`, `\frac`, `cases`, matrices) render cleanly in native OMML without garbled glyphs or clipped heights.
    - Three-line tables have crisp top/header/bottom rules, aligned columns, and no stray interior lines.
    - Double-column sections, wide figures, captions (staying with their figure/table), headers, footers, and page numbers match the template or spec without unintended page breaks.
+   - **Renderer Parity Boundary**: Automated LibreOffice rendering is an initial visual pre-check (catching broken OMML, borders, missing images, and coarse errors) and **cannot fully substitute for target Microsoft Word / WPS verification** on East Asian `docGrid`, `2 → 1 → 2` continuous column breaks, figure/table page splits, orphan headings, table squeezing, or exact page counts. Whenever LibreOffice was used (or when targeting a specific Word/WPS client), confirm final pagination and export the submission PDF in the target Word/WPS version (on Windows with Word/WPS installed, `render_docx.py` already defaults to native Word/WPS COM).
    - *If visual QA reveals layout issues*: check `keepNext`/`keepLines` on image + caption paragraphs, avoid `EXACT` line spacing on image/math paragraphs, and replace accidental `PageBreak` / `nextPage` breaks with `SectionType.CONTINUOUS`.
    - Clean up temporary directories (`/tmp/docx_qa_pages`, `unpacked/`, `/tmp/template_profile.json`) before finishing.
